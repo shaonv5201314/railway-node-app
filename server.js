@@ -1,11 +1,103 @@
 const http = require('http');
 const net = require('net');
+const dns = require('dns').promises;
 const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT || 8080);
 const UUID = (process.env.UUID || '').trim().toLowerCase();
 const HOST_US = (process.env.HOST_US || '').trim();
 const HOST_SG = (process.env.HOST_SG || '').trim();
+// Optional borrowed-exit landings, comma-separated host:port list.
+// When set, TLS traffic to Cloudflare-fronted targets is relayed via a
+// landing host so the target sees the landing IP. Everything else is direct.
+const LANDINGS = (process.env.PROXYIP || '')
+  .split(',').map((s) => s.trim()).filter(Boolean)
+  .map((s) => {
+    const i = s.lastIndexOf(':');
+    return i > 0
+      ? { host: s.slice(0, i), port: Number(s.slice(i + 1)) || 443 }
+      : { host: s, port: 443 };
+  });
+
+// Cloudflare IPv4 ranges (https://www.cloudflare.com/ips-v4)
+const CF_CIDRS = [
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+  '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+  '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+  '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+];
+
+function ipv4ToInt(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    const v = Number(p);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n;
+}
+
+function ipInCidr(ip, cidr) {
+  const [base, bitsStr] = cidr.split('/');
+  const bits = Number(bitsStr);
+  const ipInt = ipv4ToInt(ip);
+  const baseInt = ipv4ToInt(base);
+  if (ipInt === null || baseInt === null) return false;
+  if (bits === 0) return true;
+  const mask = (0xffffffff << (32 - bits)) >>> 0;
+  return (ipInt & mask) === (baseInt & mask);
+}
+
+function isCloudflareIp(ip) {
+  return CF_CIDRS.some((cidr) => ipInCidr(ip, cidr));
+}
+
+async function isCloudflareHost(host) {
+  if (net.isIP(host)) return net.isIPv4(host) && isCloudflareIp(host);
+  try {
+    const records = await Promise.race([
+      dns.lookup(host, { all: true, family: 4 }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('dns timeout')), 3000)),
+    ]);
+    return records.some((r) => isCloudflareIp(r.address));
+  } catch {
+    return false;
+  }
+}
+
+function dial(host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, host);
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('dial timeout'));
+    }, timeoutMs);
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      resolve(socket);
+    });
+    socket.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+let landingCursor = 0;
+async function openRemote(host, port) {
+  if (LANDINGS.length && port === 443 && (await isCloudflareHost(host))) {
+    const start = landingCursor++ % LANDINGS.length;
+    for (let i = 0; i < LANDINGS.length; i++) {
+      const landing = LANDINGS[(start + i) % LANDINGS.length];
+      try {
+        return await dial(landing.host, landing.port, 4000);
+      } catch { /* try next landing, then direct */ }
+    }
+  }
+  return dial(host, port, 10000);
+}
 
 function uuidToBytes(uuid) {
   const hex = uuid.replace(/-/g, '');
@@ -67,6 +159,7 @@ wss.on('connection', (ws) => {
   let remote = null;
   let headerDone = false;
   let closed = false;
+  const pending = [];
 
   const closeAll = () => {
     if (closed) return;
@@ -79,6 +172,7 @@ wss.on('connection', (ws) => {
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
     if (headerDone) {
       if (remote && !remote.destroyed) remote.write(chunk);
+      else pending.push(chunk);
       return;
     }
     buffer = Buffer.concat([buffer, chunk]);
@@ -118,23 +212,32 @@ wss.on('connection', (ws) => {
     const payload = buffer.subarray(offset);
     headerDone = true;
     buffer = Buffer.alloc(0);
+    if (payload.length) pending.push(Buffer.from(payload));
 
-    remote = net.connect(port, host, () => {
-      // VLESS response: version + addonLen(0)
+    openRemote(host, port).then((socket) => {
+      if (closed) {
+        socket.destroy();
+        return;
+      }
+      remote = socket;
       if (ws.readyState === ws.OPEN) ws.send(Buffer.from([version, 0]));
-      if (payload.length) remote.write(payload);
-    });
-    remote.on('data', (d) => {
-      if (ws.readyState === ws.OPEN) ws.send(d);
-    });
-    remote.on('error', closeAll);
-    remote.on('close', () => { try { ws.close(); } catch {} });
+      for (const chunk of pending.splice(0)) remote.write(chunk);
+      remote.on('data', (d) => {
+        if (ws.readyState === ws.OPEN) ws.send(d);
+      });
+      remote.on('error', closeAll);
+      remote.on('close', () => { try { ws.close(); } catch {} });
+    }).catch(closeAll);
   });
 
   ws.on('close', () => { if (remote) remote.destroy(); });
   ws.on('error', closeAll);
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`listening on ${PORT}`);
-});
+if (require.main === module) {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`listening on ${PORT}, landings=${LANDINGS.length}`);
+  });
+}
+
+module.exports = { isCloudflareIp, ipInCidr, LANDINGS };
